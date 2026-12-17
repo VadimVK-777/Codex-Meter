@@ -124,10 +124,33 @@ void release(HANDLE& h) {
 }
 struct Server {
     HANDLE process=nullptr,input=nullptr,output=nullptr;
+    OVERLAPPED readOp{};
+    bool reading=false;
     char line[262144],buf[8192];
     DWORD pos=0,bytes=0;
     size_t used=0;
+    // Only the child inherits the write end. The read event can be waited on
+    // alongside the refresh and shutdown events, without polling stdout.
+    bool openOutput(HANDLE* writer,SECURITY_ATTRIBUTES* sa){
+        wchar_t name[128];
+        LARGE_INTEGER tick;QueryPerformanceCounter(&tick);
+        swprintf(name,128,L"\\\\.\\pipe\\CodexMeter-%lu-%lld",GetCurrentProcessId(),tick.QuadPart);
+        readOp={};
+        readOp.hEvent=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+        if(!readOp.hEvent) return false;
+        output=CreateNamedPipeW(name,PIPE_ACCESS_INBOUND|FILE_FLAG_OVERLAPPED|FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE|PIPE_READMODE_BYTE|PIPE_WAIT|PIPE_REJECT_REMOTE_CLIENTS,1,8192,8192,0,nullptr);
+        if(output==INVALID_HANDLE_VALUE) return false;
+        *writer=CreateFileW(name,GENERIC_WRITE,0,sa,OPEN_EXISTING,SECURITY_SQOS_PRESENT|SECURITY_ANONYMOUS,nullptr);
+        return *writer!=INVALID_HANDLE_VALUE;
+    }
     void stop(){
+        if(reading){
+            CancelIoEx(output,&readOp);
+            GetOverlappedResult(output,&readOp,&bytes,TRUE);
+            reading=false;
+        }
+        release(readOp.hEvent);
         pos=bytes=0;used=0;
         release(input);
         if(process && WaitForSingleObject(process,1500)==WAIT_TIMEOUT)
@@ -143,11 +166,19 @@ struct Server {
     int nextLine(){
         while(true){
             if(pos==bytes){
-                DWORD avail;
-                if(!PeekNamedPipe(output,nullptr,0,nullptr,&avail,nullptr)) return -1;
-                if(!avail) return 0;
-                pos=0;
-                if(!ReadFile(output,buf,avail<sizeof(buf)?avail:sizeof(buf),&bytes,nullptr) || !bytes) return -1;
+                if(!reading){
+                    ResetEvent(readOp.hEvent);
+                    if(!ReadFile(output,buf,sizeof(buf),nullptr,&readOp) && GetLastError()!=ERROR_IO_PENDING) return -1;
+                    reading=true;
+                }
+                DWORD count=0;
+                if(!GetOverlappedResult(output,&readOp,&count,FALSE)){
+                    if(GetLastError()==ERROR_IO_INCOMPLETE) return 0;
+                    reading=false;return -1;
+                }
+                reading=false;
+                if(!count) return -1;
+                pos=0;bytes=count;
             }
             char ch=buf[pos++];
             if(ch=='\n'){line[used]=0;used=0;return 1;}
@@ -166,7 +197,12 @@ struct Server {
         while(GetTickCount64()-start<20000 && WaitForSingleObject(quitEvent,0)!=WAIT_OBJECT_0){
             int state=nextLine();
             if(state<0) return false;
-            if(!state){WaitForSingleObject(quitEvent,60);continue;}
+            if(!state){
+                HANDLE events[]={quitEvent,readOp.hEvent};
+                auto elapsed=GetTickCount64()-start;
+                if(elapsed>=20000 || WaitForMultipleObjects(2,events,FALSE,20000-(DWORD)elapsed)!=WAIT_OBJECT_0+1) return false;
+                continue;
+            }
             if(strstr(line,"\"method\":")){notification();continue;}
             auto field=strstr(line,"\"id\":");
             if(!field || atoi(field+5)!=id) continue;
@@ -183,7 +219,7 @@ struct Server {
         PROCESS_INFORMATION pi{};
         si.hStdError=CreateFileW(L"NUL",GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,&sa,OPEN_EXISTING,0,nullptr);
         bool ok=CreatePipe(&si.hStdInput,&input,&sa,0) &&
-            CreatePipe(&output,&si.hStdOutput,&sa,0) &&
+            openOutput(&si.hStdOutput,&sa) &&
             SetHandleInformation(input,HANDLE_FLAG_INHERIT,0) &&
             SetHandleInformation(output,HANDLE_FLAG_INHERIT,0) &&
             CreateProcessW(exe,cmd,nullptr,nullptr,TRUE,CREATE_NO_WINDOW,nullptr,nullptr,&si,&pi);
@@ -200,20 +236,21 @@ struct Server {
 static Server server;
 // Exercise the actual pipe reader without a network request.
 bool checkStream(){
-    if(!CreatePipe(&server.output,&server.input,nullptr,0)) return false;
+    if(!server.openOutput(&server.input,nullptr)) return false;
     Snapshot response,event;
     bool ok=server.send(R"({"id":2,"result":{"rateLimits":{"primary":{"usedPercent":12,"windowDurationMins":300,"resetsAt":2000000000}}}})" "\n"
         R"({"method":"account/rateLimits/updated","params":{"rateLimits":)")
         && server.receive(2,&response) && response.quota[0].left==88
         && server.nextLine()==0
         && server.send(R"({"limitId":"codex","secondary":{"usedPercent":94,"windowDurationMins":10080,"resetsAt":2000000000}}}})" "\n")
+        && WaitForSingleObject(server.readOp.hEvent,1000)==WAIT_OBJECT_0
         && server.nextLine()==1 && parse(server.line,event)
-        && event.quota[1].left==6 && event.quota[0].left==-1;
+        && event.quota[1].left==6 && event.quota[0].left==-1
+        && server.nextLine()==0 && server.reading;
     server.stop();
     return ok;
 }
 DWORD WINAPI worker(void*){
-    HANDLE waits[]={quitEvent,refreshEvent};
     DWORD retry=5000;
     while(WaitForSingleObject(quitEvent,0)!=WAIT_OBJECT_0){
         auto start=GetTickCount64();
@@ -233,15 +270,18 @@ DWORD WINAPI worker(void*){
             retry=5000;
             if(due<=now) due=now+interval;
         }
+        HANDLE waits[]={quitEvent,refreshEvent,server.readOp.hEvent};
         while((now=GetTickCount64())<due){
-            DWORD wait=(DWORD)(due-now);
-            if(ok && wait>500) wait=500;
-            DWORD result=WaitForMultipleObjects(2,waits,FALSE,wait);
-            if(result!=WAIT_TIMEOUT) break;
-            if(!ok) continue;
-            int state=0;
-            for(int i=0;i<64 && (state=server.nextLine())>0;i++) server.notification();
-            if(state<0){server.stop();break;}
+            if(ok){
+                int state=server.nextLine();
+                if(state<0){server.stop();break;}
+                if(state>0){
+                    server.notification();
+                    if(WaitForMultipleObjects(2,waits,FALSE,0)!=WAIT_TIMEOUT) break;
+                    continue;
+                }
+            }
+            if(WaitForMultipleObjects(ok?3:2,waits,FALSE,(DWORD)(due-now))!=WAIT_OBJECT_0+2) break;
         }
     }
     server.stop();
