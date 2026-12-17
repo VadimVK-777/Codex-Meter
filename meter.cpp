@@ -389,16 +389,38 @@ HICON numberIcon(int i,int v,const Preferences& style=prefs){
     return icon;
 }
 bool icons(DWORD action){
+    struct Key{
+        int percent,pixels;
+        DWORD face,size,weight;
+        COLORREF color;
+        bool operator==(const Key&) const = default;
+    };
+    struct Slot{Key key{};HICON icon=nullptr;bool published=false;};
+    static Slot slots[2];
     bool ok=true;
     for(int i=0;i<2;i++){
+        auto& slot=slots[i];
         NOTIFYICONDATAW t{};t.cbSize=sizeof(t);t.hWnd=panel;t.uID=i+1;
         t.uFlags=NIF_ICON|NIF_MESSAGE|NIF_TIP;t.uCallbackMessage=trayMsg;
         wcscpy(t.szTip,i?L"Codex · Неделя":L"Codex · 5 часов");
-        if(action!=NIM_DELETE) t.hIcon=numberIcon(i,value(i));
-        if(!Shell_NotifyIconW(action,&t)){
-            if(action!=NIM_MODIFY || !Shell_NotifyIconW(NIM_ADD,&t)) ok=false;
+        if(action==NIM_DELETE){
+            Shell_NotifyIconW(action,&t);
+            if(slot.icon) DestroyIcon(slot.icon);
+            slot={};continue;
         }
-        if(t.hIcon) DestroyIcon(t.hIcon);
+        int v=value(i);
+        Key key{v,GetSystemMetrics(SM_CXSMICON),prefs.face,prefs.sizeIndex,prefs.weight,tint(v)};
+        if(!slot.icon || !(key==slot.key)){
+            auto icon=numberIcon(i,v);
+            if(!icon){ok=false;continue;}
+            if(slot.icon) DestroyIcon(slot.icon);
+            slot={key,icon,false};
+        }
+        if(action==NIM_MODIFY && slot.published) continue;
+        t.hIcon=slot.icon;
+        slot.published=Shell_NotifyIconW(action,&t) ||
+            (action==NIM_MODIFY && Shell_NotifyIconW(NIM_ADD,&t));
+        if(!slot.published) ok=false;
     }
     return ok;
 }
