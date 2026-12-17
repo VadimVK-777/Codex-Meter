@@ -426,6 +426,7 @@ bool icons(DWORD action){
 }
 
 int dpi=96;
+void scheduleHealthCheck();
 HWND options;
 bool preview=false;
 void hide();
@@ -539,7 +540,7 @@ INT_PTR CALLBACK settingsProc(HWND dlg,UINT msg,WPARAM wp,LPARAM lp){
         prefs=draft;
         applyOpacity(prefs);
         InterlockedExchange(&mode,prefs.interval);
-        if(changed) SetEvent(refreshEvent);
+        if(changed){SetEvent(refreshEvent);scheduleHealthCheck();}
         icons(NIM_MODIFY);InvalidateRect(panel,nullptr,FALSE);
         if(id==IDOK) DestroyWindow(dlg);
         else updateApply(dlg);
@@ -554,6 +555,37 @@ void openSettings(){
 }
 int px(int n){return MulDiv(n,dpi,96);}
 constexpr int width=316,height=254;
+// Resources belong to the UI thread and only live while the card is visible.
+struct CardCache {
+    HDC dc{};
+    HBITMAP image{};
+    HGDIOBJ original{};
+    HFONT fonts[20]{};
+    int scale=0,percent[2]{-2,-2};
+    COLORREF colors[2]{};
+    Preferences style{};
+    wchar_t lines[3][128]{};
+    void clear(){
+        if(dc){SelectObject(dc,original);DeleteDC(dc);}
+        if(image) DeleteObject(image);
+        for(auto f:fonts) if(f) DeleteObject(f);
+        *this=CardCache{};
+    }
+    bool prepare(HDC target,const Preferences& current){
+        if(dc && scale==dpi && !memcmp(&style,&current,sizeof(style))) return true;
+        clear();
+        scale=dpi;style=current;
+        dc=CreateCompatibleDC(target);
+        image=CreateCompatibleBitmap(target,px(width),px(height));
+        if(!dc || !image){clear();return false;}
+        original=SelectObject(dc,image);
+        return true;
+    }
+} card;
+void invalidateBand(int y,int h){
+    RECT r{0,px(y),px(width),px(y+h)};
+    InvalidateRect(panel,&r,FALSE);
+}
 void draw(HDC dc){
     const auto& style=preview?draft:prefs;
     auto rect=[&](int x,int y,int w,int h,COLORREF color){
@@ -562,31 +594,47 @@ void draw(HDC dc){
     };
     SetBkMode(dc,TRANSPARENT);
     auto label=[&](int y,const wchar_t* str,int size,int weight,COLORREF color,bool right=false){
-        auto font=CreateFontW(-px(size),0,0,0,weight,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,
+        // Each of the six card text styles has a distinct size.
+        auto& font=card.fonts[size];
+        if(!font) font=CreateFontW(-px(size),0,0,0,weight,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,
             right && size==18 && style.face?faces[style.face]:L"Segoe UI");
         auto old=SelectObject(dc,font);
         RECT r{px(19),px(y),px(width-19),px(y+size+7)};
         SetTextColor(dc,color);
         DrawTextW(dc,str,-1,&r,DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX|(right?DT_RIGHT:0));
-        SelectObject(dc,old);DeleteObject(font);
+        SelectObject(dc,old);
     };
     COLORREF bg=style.background;
     bool light=299*GetRValue(bg)+587*GetGValue(bg)+114*GetBValue(bg)>145000;
     COLORREF white=light?RGB(18,24,32):RGB(243,246,251);
     COLORREF grey=light?RGB(44,52,65):RGB(205,212,224);
     COLORREF track=light?RGB(165,174,183):RGB(65,75,91);
-    rect(0,0,width,height,bg);
-    label(10,L"Codex",19,650,white);
-    label(14,L"ОСТАТОК",11,600,grey,true);
-    rect(19,46,278,1,track);
+    if(card.percent[0]==-2){
+        rect(0,0,width,height,bg);
+        label(10,L"Codex",19,650,white);
+        label(14,L"ОСТАТОК",11,600,grey,true);
+        rect(19,46,278,1,track);
+        rect(19,212,278,1,track);
+    }
     wchar_t s[128];
+    auto line=[&](int i,int y,int size){
+        if(!wcscmp(card.lines[i],s)) return;
+        wcscpy(card.lines[i],s);
+        rect(19,y,278,size+7,bg);
+        label(y,s,size,400,grey);
+    };
     for(int i=0;i<2;i++){
         int y=56+i*81,v=value(i);
-        label(y,i?L"Неделя":L"5 часов",15,600,white);
-        if(v>=0) swprintf(s,128,L"%d%%",v);else wcscpy(s,L"—");
-        label(y-2,s,18,700,tint(v,style),true);
-        rect(19,y+30,278,5,track);
-        if(v>0) rect(19,y+30,MulDiv(278,v,100),5,tint(v,style));
+        auto color=tint(v,style);
+        if(card.percent[i]!=v || card.colors[i]!=color){
+            card.percent[i]=v;card.colors[i]=color;
+            rect(19,y-2,278,25,bg);
+            label(y,i?L"Неделя":L"5 часов",15,600,white);
+            if(v>=0) swprintf(s,128,L"%d%%",v);else wcscpy(s,L"—");
+            label(y-2,s,18,700,color,true);
+            rect(19,y+30,278,5,track);
+            if(v>0) rect(19,y+30,MulDiv(278,v,100),5,color);
+        }
         auto reset=data.quota[i].reset;
         if(v>=0){
             tm local{};localtime_s(&local,&reset);
@@ -597,14 +645,13 @@ void draw(HDC dc){
             swprintf(s,128,L"Сброс через %ls%02d:%02d:%02d  ·  %02d.%02d в %02d:%02d",
                 days,sec/3600%24,sec/60%60,sec%60,local.tm_mday,local.tm_mon+1,local.tm_hour,local.tm_min);
         } else wcscpy(s,data.updated?L"Нет актуальных данных":failed?L"Нет данных":L"Получаю данные…");
-        label(y+41,s,13,400,grey);
+        line(i,y+41,13);
     }
-    rect(19,212,278,1,track);
     if(data.updated){
         tm local{};localtime_s(&local,&data.updated);
         swprintf(s,128,L"%ls %02d:%02d:%02d",failed?L"Нет связи · Данные на":L"Обновлено в",local.tm_hour,local.tm_min,local.tm_sec);
     }else wcscpy(s,failed?L"Проверьте вход в Codex и подключение":L"Подключение к Codex…");
-    label(222,s,12,400,grey);
+    line(2,222,12);
 }
 
 bool startup(bool toggle){
@@ -627,6 +674,7 @@ void hide(){
     preview=false;
     applyOpacity(prefs);
     pinned=pending=false;KillTimer(panel,1);KillTimer(panel,2);ShowWindow(panel,SW_HIDE);
+    card.clear();
 }
 void previewPanel(){
     preview=pinned=true;
@@ -656,7 +704,9 @@ void popup(){
     if(y<a.top) y=anchor.bottom+px(9);
     SetWindowPos(panel,HWND_TOPMOST,x,y,px(width),px(height),SWP_NOACTIVATE|SWP_SHOWWINDOW);
     SetTimer(panel,4,1000,nullptr);
-    SetTimer(panel,2,100,nullptr);
+    if(!pinned) SetTimer(panel,2,100,nullptr);
+    else KillTimer(panel,2);
+    InvalidateRect(panel,nullptr,FALSE);
 }
 const wchar_t* menuLabels[]={L"",L"Обновить сейчас",L"Запускать вместе с Windows",L"Выход",L"Настройки…"};
 void drawMenuRow(const DRAWITEMSTRUCT& row){
@@ -700,6 +750,29 @@ int trayMenu(HWND hwnd,POINT p){
     DestroyMenu(menu);DeleteObject(bg);PostMessageW(hwnd,WM_NULL,0,0);
     return choice;
 }
+// Arm one deadline for the next reset or overdue refresh, even while hidden.
+void scheduleHealthCheck(){
+    KillTimer(panel,3);
+    time_t due=0;
+    if(data.updated && !failed) due=data.updated+periods[prefs.interval]+41;
+    for(auto& q:data.quota) if(q.reset && (!due || q.reset<due)) due=q.reset;
+    if(!due) return;
+    auto seconds=due-time(nullptr);
+    SetTimer(panel,3,seconds<=0?1000:seconds>86400?86400000:(UINT)seconds*1000,nullptr);
+}
+void checkDeadlines(){
+    auto now=time(nullptr);
+    bool expired=false,changed=false;
+    if(data.updated && now-data.updated>periods[prefs.interval]+40 && !failed){
+        failed=true;changed=true;
+    }
+    for(auto& q:data.quota) if(q.reset && now>=q.reset){
+        q={};expired=changed=true;
+    }
+    if(changed){icons(NIM_MODIFY);InvalidateRect(panel,nullptr,FALSE);}
+    if(expired) SetEvent(refreshEvent);
+    scheduleHealthCheck();
+}
 LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     if(msg==restartMsg && restartMsg){icons(NIM_ADD);return 0;}
     switch(msg){
@@ -714,14 +787,34 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         if(row.CtlType!=ODT_MENU || row.itemID>=_countof(menuLabels)) break;
         drawMenuRow(row);return TRUE;
     }
-    case resultMsg:
+    case resultMsg:{
+        bool statusChanged=failed!=(!wp);
+        auto previous=data;
         failed=!wp;
         if(wp){
             Snapshot fresh=*(Snapshot*)lp;
             if(wp==2) for(int i=0;i<2;i++) if(fresh.quota[i].left<0) fresh.quota[i]=data.quota[i];
+            // An already expired reply must not schedule an immediate retry loop.
+            for(auto& q:fresh.quota) if(q.reset && q.reset<=fresh.updated) q={};
             data=fresh;
         }
-        icons(NIM_MODIFY);InvalidateRect(hwnd,nullptr,FALSE);return 0;
+        scheduleHealthCheck();
+        icons(NIM_MODIFY);
+        if(IsWindowVisible(hwnd)){
+            for(int i=0;i<2;i++){
+                auto& q=data.quota[i];
+                if(statusChanged || previous.quota[i].left!=q.left ||
+                   previous.quota[i].reset!=q.reset || !previous.updated)
+                    invalidateBand(54+i*81,64);
+            }
+            if(statusChanged || previous.updated!=data.updated) invalidateBand(222,19);
+        }
+        return 0;
+    }
+    case WM_TIMECHANGE:checkDeadlines();InvalidateRect(hwnd,nullptr,FALSE);return 0;
+    case WM_POWERBROADCAST:
+        if(wp==PBT_APMRESUMEAUTOMATIC){checkDeadlines();SetEvent(refreshEvent);}
+        return TRUE;
     case trayMsg:{
         POINT p;GetCursorPos(&p);
         if(lp==WM_RBUTTONUP){
@@ -743,33 +836,32 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         return 0;
     }
     case WM_TIMER:{
-        POINT p;GetCursorPos(&p);
+        POINT p{};
+        if(wp==1 || wp==2) GetCursorPos(&p);
         if(wp==1){
             pending=false;
             if(PtInRect(&anchor,p)) popup();else KillTimer(hwnd,1);
         } else if(wp==2 && !pinned){
             RECT r;GetWindowRect(hwnd,&r);InflateRect(&r,5,px(12));
             if(!PtInRect(&anchor,p) && !PtInRect(&r,p)) hide();
-        } else if(wp==3 || wp==4){
-            if(wp==4) InvalidateRect(hwnd,nullptr,FALSE);
-            if(data.updated && time(nullptr)-data.updated>periods[prefs.interval]+40 && !failed){failed=true;icons(NIM_MODIFY);}
-            for(auto& q:data.quota) if(q.reset && time(nullptr)>=q.reset){
-                q={};icons(NIM_MODIFY);SetEvent(refreshEvent);
-            }
+        } else if(wp==3) checkDeadlines();
+        else if(wp==4 && IsWindowVisible(hwnd)){
+            for(int i=0;i<2;i++) if(data.quota[i].reset) invalidateBand(97+81*i,20);
         }
         return 0;
     }
     case WM_LBUTTONUP:hide();return 0;
-    case WM_DPICHANGED:dpi=LOWORD(wp);if(preview) previewPanel();else if(IsWindowVisible(hwnd))popup();return 0;
+    case WM_DPICHANGED:dpi=LOWORD(wp);icons(NIM_MODIFY);if(preview) previewPanel();else if(IsWindowVisible(hwnd))popup();return 0;
     case WM_PAINT:{
         PAINTSTRUCT ps;auto dc=BeginPaint(hwnd,&ps);
-        auto mem=CreateCompatibleDC(dc);
-        auto bmp=CreateCompatibleBitmap(dc,px(width),px(height));
-        auto old=SelectObject(mem,bmp);draw(mem);
-        BitBlt(dc,0,0,px(width),px(height),mem,0,0,SRCCOPY);
-        SelectObject(mem,old);DeleteObject(bmp);DeleteDC(mem);EndPaint(hwnd,&ps);return 0;
+        if(card.prepare(dc,preview?draft:prefs)){
+            draw(card.dc);
+            // BeginPaint clips the copy to the union of invalidated bands.
+            BitBlt(dc,0,0,px(width),px(height),card.dc,0,0,SRCCOPY);
+        }else{draw(dc);card.clear();}
+        EndPaint(hwnd,&ps);return 0;
     }
-    case WM_DESTROY:SetEvent(quitEvent);icons(NIM_DELETE);PostQuitMessage(0);return 0;
+    case WM_DESTROY:SetEvent(quitEvent);card.clear();icons(NIM_DELETE);PostQuitMessage(0);return 0;
     }
     return DefWindowProcW(hwnd,msg,wp,lp);
 }
@@ -798,7 +890,6 @@ int WINAPI wWinMain(HINSTANCE app,HINSTANCE,LPWSTR args,int){
     applyOpacity(prefs);
     DWORD round=2;DwmSetWindowAttribute(panel,33,&round,sizeof(round));
     if(!icons(NIM_ADD)){icons(NIM_DELETE);return 3;}
-    SetTimer(panel,3,10000,nullptr);
     HANDLE thread=CreateThread(nullptr,0,worker,nullptr,0,nullptr);
     if(!thread){icons(NIM_DELETE);return 4;}
     if(!wcscmp(args,L"--settings")) openSettings();
