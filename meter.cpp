@@ -444,15 +444,22 @@ COLORREF& choiceColor(UINT id){
     if(id==215) return draft.background;
     return draft.colors[id-210];
 }
+#include "tray_visibility.h"
 void updateApply(HWND dlg){
     HWND button=GetDlgItem(dlg,222);
-    bool dirty=memcmp(&prefs,&draft,sizeof(prefs))!=0;
+    bool dirty=memcmp(&prefs,&draft,sizeof(prefs))!=0 ||
+        trayVisibility::draftEnabled!=bool(trayVisibility::state.enabled);
     if(!dirty && GetFocus()==button) SendMessageW(dlg,WM_NEXTDLGCTL,(WPARAM)GetDlgItem(dlg,IDOK),TRUE);
     EnableWindow(button,dirty);
 }
 #include "settings_ui.h"
 void showDraft(HWND dlg){
     ui::recolor(dlg);
+    auto toggle=GetDlgItem(dlg,223);
+    SetWindowLongPtrW(toggle,GWLP_USERDATA,trayVisibility::draftEnabled);
+    SetWindowTextW(toggle,trayVisibility::draftEnabled?
+        L"Показывать обе цифры рядом с часами при запуске, включено":
+        L"Показывать обе цифры рядом с часами при запуске, выключено");
     for(int i=0;i<(int)_countof(menuOrder);i++)
         if(menuOrder[i]==draft.interval) SendDlgItemMessageW(dlg,201,CB_SETCURSEL,i,0);
     SendDlgItemMessageW(dlg,202,CB_SETCURSEL,draft.face,0);
@@ -465,6 +472,7 @@ void showDraft(HWND dlg){
 }
 INT_PTR CALLBACK settingsProc(HWND dlg,UINT msg,WPARAM wp,LPARAM lp){
     if(msg==WM_INITDIALOG){
+        trayVisibility::draftEnabled=trayVisibility::state.enabled!=0;
         options=dlg;draft=prefs;ui::init(dlg);
         const wchar_t* labels[]={L"15 секунд",L"30 секунд",L"1 минута",L"2 минуты",L"5 минут",L"10 минут",L"15 минут",L"Интеллектуальный",L"1 секунда"};
         static_assert(_countof(labels)==_countof(periods));
@@ -503,6 +511,10 @@ INT_PTR CALLBACK settingsProc(HWND dlg,UINT msg,WPARAM wp,LPARAM lp){
     if(msg!=WM_COMMAND) return FALSE;
     int id=LOWORD(wp);
     if(id==IDCANCEL){DestroyWindow(dlg);return TRUE;}
+    if(id==223){
+        trayVisibility::draftEnabled=!trayVisibility::draftEnabled;
+        showDraft(dlg);return TRUE;
+    }
     if(id==221){if(preview) hide();else previewPanel();return TRUE;}
     if(id>=201 && id<=206 && id!=203 && HIWORD(wp)==CBN_SELCHANGE){
         int index=(int)SendDlgItemMessageW(dlg,id,CB_GETCURSEL,0,0);
@@ -530,18 +542,23 @@ INT_PTR CALLBACK settingsProc(HWND dlg,UINT msg,WPARAM wp,LPARAM lp){
         }
         return TRUE;
     }
-    if(id==220){draft=Preferences{};showDraft(dlg);return TRUE;}
+    if(id==220){draft=Preferences{};trayVisibility::draftEnabled=false;showDraft(dlg);return TRUE;}
     if(id==IDOK || id==222){
         if(RegSetKeyValueW(HKEY_CURRENT_USER,configKey,L"PreferencesV3",REG_BINARY,&draft,sizeof(draft))){
             MessageBoxW(dlg,L"Не удалось сохранить настройки.",L"Codex Meter",MB_ICONWARNING);
             return TRUE;
         }
         bool changed=prefs.interval!=draft.interval;
+        bool toggle=trayVisibility::draftEnabled!=bool(trayVisibility::state.enabled);
         prefs=draft;
         applyOpacity(prefs);
         InterlockedExchange(&mode,prefs.interval);
         if(changed){SetEvent(refreshEvent);scheduleHealthCheck();}
         icons(NIM_MODIFY);InvalidateRect(panel,nullptr,FALSE);
+        if(toggle && !trayVisibility::apply(trayVisibility::draftEnabled)){
+            MessageBoxW(dlg,L"Windows не позволила изменить видимость значков. Откройте параметры панели задач и выберите значки вручную. Остальные настройки сохранены.",L"Codex Meter",MB_ICONWARNING);
+            return TRUE;
+        }
         if(id==IDOK) DestroyWindow(dlg);
         else updateApply(dlg);
         return TRUE;
@@ -774,7 +791,9 @@ void checkDeadlines(){
     scheduleHealthCheck();
 }
 LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
-    if(msg==restartMsg && restartMsg){icons(NIM_ADD);return 0;}
+    if(msg==restartMsg && restartMsg){
+        icons(NIM_ADD);trayVisibility::retries=0;trayVisibility::onStart(hwnd);return 0;
+    }
     switch(msg){
     case WM_MEASUREITEM:{
         auto& item=*(MEASUREITEMSTRUCT*)lp;
@@ -836,6 +855,7 @@ LRESULT CALLBACK proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         return 0;
     }
     case WM_TIMER:{
+        if(wp==5){trayVisibility::onStart(hwnd);return 0;}
         POINT p{};
         if(wp==1 || wp==2) GetCursorPos(&p);
         if(wp==1){
@@ -889,7 +909,10 @@ int WINAPI wWinMain(HINSTANCE app,HINSTANCE,LPWSTR args,int){
     if(!panel) return 2;
     applyOpacity(prefs);
     DWORD round=2;DwmSetWindowAttribute(panel,33,&round,sizeof(round));
+    trayVisibility::load();
+    if(trayVisibility::state.enabled) trayVisibility::apply(true);
     if(!icons(NIM_ADD)){icons(NIM_DELETE);return 3;}
+    trayVisibility::onStart(panel);
     HANDLE thread=CreateThread(nullptr,0,worker,nullptr,0,nullptr);
     if(!thread){icons(NIM_DELETE);return 4;}
     if(!wcscmp(args,L"--settings")) openSettings();

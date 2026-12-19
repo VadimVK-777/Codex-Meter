@@ -107,6 +107,20 @@ void drawChoice(DRAWITEMSTRUCT& item){
     bool footer=id==220 || id==222 || id==IDOK || id==IDCANCEL;
     auto base=footer?t.bg:t.card;
     fill(dc,r,base);
+    if(id==223){
+        fill(dc,r,t.bg);
+        bool on=GetWindowLongPtrW(item.hwndItem,GWLP_USERDATA)!=0;
+        rounded(dc,r,t.card,hover==item.hwndItem || (item.itemState&ODS_FOCUS)?t.accent:t.stroke,12);
+        r.left+=dip(20);
+        text(dc,r,L"Показывать обе цифры рядом с часами при запуске",t.ink,14,500);
+        int cy=r.bottom/2,x=r.right-dip(67);
+        text(dc,{x-dip(184),0,x-dip(14),r.bottom},L"Экспериментально",t.secondary,12,400,DT_RIGHT);
+        COLORREF bg=on?t.accent:t.stroke;
+        rounded(dc,{x,cy-dip(11),x+dip(44),cy+dip(11)},bg,bg,11);
+        int cx=x+dip(on?33:11);
+        rounded(dc,{cx-dip(8),cy-dip(8),cx+dip(8),cy+dip(8)},contrast(bg),contrast(bg),8);
+        return;
+    }
     if(id==203){
         COLORREF bg=t.dark?mix(t.card,0,50):RGB(25,30,40);
         rounded(dc,r,bg,bg,9);
